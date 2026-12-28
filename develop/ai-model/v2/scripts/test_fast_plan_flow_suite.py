@@ -255,7 +255,8 @@ class FakeWAS:
         if plan_type in {"diet", "all"}:
             self.diet_items = [] if scope == "all" else [item for item in self.diet_items if item.get("day") not in dates]
 
-    async def put_plan_check(self, user_id: str, item_id: str, *, idempotency_key: str | None = None) -> None:
+    async def put_plan_check(self, user_id: str, item_id: str, *, idempotency_key: str | None = None,
+                             receipt_id: str | None = None) -> None:
         return None
 
     async def put_user_profile(self, user_id: str, changes: dict[str, Any]) -> None:

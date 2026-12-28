@@ -709,6 +709,7 @@ async function finishIdempotency(context, statusCode, responseBody) {
     .from('ai_was_idempotency_keys')
     .update({
       status: 'completed',
+      ...(context.planReceipt && { plan_receipt: context.planReceipt }),
       status_code: statusCode,
       response_body: responseBody,
       last_error: null,
@@ -926,6 +927,33 @@ exports.updateProfile = async (req, res) => {
   }
 };
 
+async function submitChatPlan(req, res, userId, planType, dates, items = null) {
+  const { _command_us: order, _receipt_id: receipt, ...body } = req.body;
+  const key = readIdempotencyKey(req);
+  if (!key || !Number.isSafeInteger(order) || order < 1 ||
+      typeof receipt !== 'string' || !/^[0-9a-f]{32}$/.test(receipt)) {
+    return res.status(412).json({ error: 'Missing or invalid plan command metadata.' });
+  }
+  // The command time orders independent submissions. A retry of one submission
+  // may arrive with a new timestamp, but must still match its original content.
+  const operation = items === null ? 'plan_delete' : 'plan_write';
+  const { data, error } = await supabase.rpc('apply_chat_plan_command', {
+    p_user_id: userId,
+    p_key: key,
+    p_hash: hashIdempotencyRequest({ body }, userId, operation),
+    p_receipt: receipt,
+    p_order: order,
+    p_kind: planType,
+    p_dates: dates && [...dates].sort(),
+    p_items: items && planType === 'diet' ? planMutationService.chatDietRows(userId, items) : items,
+  });
+  if (error) throw error;
+  if (![200, 409, 412].includes(data?.status) || !data.body) {
+    throw new Error('Invalid apply_chat_plan_command result');
+  }
+  return res.status(data.status).json(data.body);
+}
+
 // POST /api/plan/create/:user_id
 exports.createPlan = async (req, res) => {
   let idempotency = null;
@@ -945,10 +973,13 @@ exports.createPlan = async (req, res) => {
       return res.status(400).json({ error: 'plan_type and valid items are required.' });
     }
 
+    const targetDates = dedupeDates(normalizedItems);
+    if (req.body.on_conflict === 'replace') {
+      return await submitChatPlan(req, res, userId, planType, targetDates, normalizedItems);
+    }
     idempotency = await beginIdempotency(req, res, userId, 'plan_write');
     if (idempotency.handled) return;
 
-    const targetDates = dedupeDates(normalizedItems);
     const conflictDates = await planMutationService.loadExistingConflictDates(
       supabase,
       userId,
@@ -981,6 +1012,19 @@ exports.createPlan = async (req, res) => {
   }
 };
 
+async function replacePlan(res, idempotency, userId, planType, normalizedItems) {
+  const updated = planType === 'workout'
+    ? await planMutationService.replaceWorkoutPlans(supabase, userId, normalizedItems)
+    : await planMutationService.replaceDietPlans(supabase, userId, normalizedItems);
+
+  return sendWithIdempotency(res, idempotency, 200, {
+    status: 'success',
+    plan_type: planType,
+    replaced_dates: dedupeDates(normalizedItems),
+    updated_count: updated.length,
+  });
+}
+
 // PUT /api/plan/update/:user_id
 exports.updatePlan = async (req, res) => {
   let idempotency = null;
@@ -1000,21 +1044,12 @@ exports.updatePlan = async (req, res) => {
       return res.status(400).json({ error: 'plan_type and valid items are required.' });
     }
 
-    const targetDates = dedupeDates(normalizedItems);
-
+    if ('_command_us' in req.body || '_receipt_id' in req.body) {
+      return await submitChatPlan(req, res, userId, planType, dedupeDates(normalizedItems), normalizedItems);
+    }
     idempotency = await beginIdempotency(req, res, userId, 'plan_write');
     if (idempotency.handled) return;
-
-    const updated = planType === 'workout'
-      ? await planMutationService.replaceWorkoutPlans(supabase, userId, normalizedItems)
-      : await planMutationService.replaceDietPlans(supabase, userId, normalizedItems);
-
-    return sendWithIdempotency(res, idempotency, 200, {
-      status: 'success',
-      plan_type: planType,
-      replaced_dates: targetDates,
-      updated_count: updated.length,
-    });
+    return await replacePlan(res, idempotency, userId, planType, normalizedItems);
   } catch (error) {
     await failIdempotency(idempotency, error);
     logger.error('Internal updatePlan error.', logger.errorMetadata(error));
@@ -1044,6 +1079,9 @@ exports.deletePlan = async (req, res) => {
     let deletedWorkoutCount = 0;
     let deletedDietCount = 0;
 
+    if ('_command_us' in req.body || '_receipt_id' in req.body) {
+      return await submitChatPlan(req, res, userId, planType, targetScope === 'all' ? null : targetDates);
+    }
     idempotency = await beginIdempotency(req, res, userId, 'plan_delete');
     if (idempotency.handled) return;
 
@@ -1099,6 +1137,7 @@ exports.checkPlan = async (req, res) => {
 
     idempotency = await beginIdempotency(req, res, userId, 'plan_check');
     if (idempotency.handled) return;
+    idempotency.planReceipt = req.body._receipt_id;
 
     if (parsed.kind === 'exercise-item') {
       const ownedItem = await getOwnedExerciseItem(userId, parsed.numericId);

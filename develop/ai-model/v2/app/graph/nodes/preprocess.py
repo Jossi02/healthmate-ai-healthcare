@@ -102,6 +102,9 @@ def make_preprocess_node(deps: NodeDeps):
                     detail={"write_type": write["write_type"]},
                 )
             except ExternalServiceError as exc:
+                if write["write_type"] in {"plan_create", "plan_update", "plan_delete"} and exc.is_http_status(409, 412):
+                    logger.warning("Discarding rejected plan retry: %s", write["write_type"])
+                    continue
                 failed_write = _mark_pending_write_failed(write, current_turn, exc)
                 if not _pending_write_exhausted(failed_write):
                     still_pending.append(failed_write)

@@ -71,10 +71,13 @@ class WASClient:
         item_id: str,
         *,
         idempotency_key: str | None = None,
+        receipt_id: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {"item_id": item_id}
         if idempotency_key:
             payload["_idempotency_key"] = idempotency_key
+        if receipt_id:
+            payload["_receipt_id"] = receipt_id
         await self._put(f"/api/plan/check/{user_id}", payload)
 
     # ── 내부 헬퍼 ─────────────────────────────────────────────────────────────

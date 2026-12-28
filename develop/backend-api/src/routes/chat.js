@@ -10,6 +10,7 @@ router.get('/threads', chatController.listThreads);
 router.get('/threads/:session_id', chatController.getThread);
 router.delete('/threads/:session_id', chatController.deleteThread);
 router.post('/', chatController.sendMessage);
+router.post('/plan-write-status', chatController.planWriteStatus);
 router.post('/feedback', chatController.submitFeedback);
 
 module.exports = router;

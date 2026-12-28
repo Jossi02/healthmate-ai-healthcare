@@ -2,6 +2,10 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const { mock } = require('node:test');
+
+// The "today" endpoint must see the same KST day as both tenants' seeded plans.
+mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-08-31T03:00:00Z') });
 
 const USER_A = '11111111-1111-4111-8111-111111111111';
 const USER_B = '22222222-2222-4222-8222-222222222222';
@@ -415,6 +419,7 @@ const outboundRequests = [];
 const axiosModule = require('axios');
 const mockPost = async (url, payload) => {
   outboundRequests.push({ url, payload: clone(payload) });
+  if (url.endsWith('/chat')) return { data: { response: 'ok', session_id: payload.session_id } };
   if (url.includes('/home/recommendations')) {
     return { data: { received_user_id: payload.user_id } };
   }
@@ -649,6 +654,99 @@ scenario('internal API reads and child checks honor the path user', async (baseU
   });
   assert.equal(response.status, 404);
   assert.equal(findRow('exercise_items', (row) => row.item_id === 201).is_completed, false);
+});
+
+scenario('chat forwards the client command ID with the authenticated user', async (baseUrl) => {
+  const response = await request(baseUrl, '/api/v1/chat', {
+    method: 'POST',
+    body: { message: 'save', user_id: USER_B, client_user_message_id: 'turn-1' },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(outboundRequests[0].payload.user_id, USER_A);
+  assert.equal(outboundRequests[0].payload.client_user_message_id, 'turn-1');
+});
+
+scenario('ordered chat writes cannot fall back to unguarded replacement', async (baseUrl) => {
+  const calls = [];
+  fakeSupabase.rpc = async (name, args) => {
+    assert.equal(name, 'apply_chat_plan_command');
+    assert.equal(args.p_user_id, USER_A);
+    calls.push(args);
+    const status = args.p_key === 'stale' ? 412 : args.p_key === 'conflict' ? 409 : 200;
+    return { data: { status, body: { status } } };
+  };
+  const write = (action, method, extra = {}) => request(baseUrl, `/api/plan/${action}/${USER_A}`, {
+    method, internal: true,
+    body: {
+      plan_type: 'workout', _idempotency_key: 'submit',
+      items: [{ day: '2026-08-31', name: 'walk', ex_list: [{ exercise_name: 'walk' }] }],
+      ...extra,
+    },
+  });
+  const create = (extra) => write('create', 'POST', extra);
+  const meta = { _command_us: 42, _receipt_id: 'a'.repeat(32) };
+  const approved = { on_conflict: 'replace', ...meta };
+  try {
+    assert.equal((await create({ _idempotency_key: 'unapproved' })).status, 409);
+    assert.equal((await create({ on_conflict: 'replace' })).status, 412);
+    assert.equal((await create({ ...approved, _command_us: -1 })).status, 412);
+    assert.equal(calls.length, 0);
+    assert.equal((await create(approved)).status, 200);
+    assert.equal(calls[0].p_key, 'submit');
+    assert.equal(calls[0].p_order, 42);
+    assert.equal(calls[0].p_receipt, meta._receipt_id);
+    assert.deepEqual(calls[0].p_dates, ['2026-08-31']);
+    assert.equal(calls[0].p_items[0].name, 'walk');
+    assert.equal((await create({ ...approved, _command_us: 43 })).status, 200);
+    assert.equal(calls[0].p_hash, calls[1].p_hash);
+    assert.equal((await create({ ...approved, _idempotency_key: 'stale' })).status, 412);
+    assert.equal((await create({ ...approved, _idempotency_key: 'conflict' })).status, 409);
+    assert.equal((await write('update', 'PUT', {
+      ...meta, plan_type: 'diet', items: [{ day: '2026-09-01', name: 'Lunch', detail: 'rice' }],
+    })).status, 200);
+    assert.equal(calls.at(-1).p_items[0].food_name, 'rice');
+    assert.equal(calls.at(-1).p_items[0].target_date, '2026-09-01');
+    assert.equal((await write('delete', 'DELETE', {
+      ...meta, plan_type: 'all', target_scope: 'all',
+    })).status, 200);
+    assert.equal(calls.at(-1).p_kind, 'all');
+    assert.equal(calls.at(-1).p_dates, null);
+    assert.equal(calls.at(-1).p_items, null);
+    fakeSupabase.rpc = async () => ({ error: new Error('offline') });
+    assert.equal((await create(approved)).status, 500);
+    assert.ok(fakeSupabase.tables.user_exercise_plans.length);
+  } finally {
+    delete fakeSupabase.rpc;
+  }
+});
+
+scenario('all plan receipts must belong to the user and be successful', async (baseUrl) => {
+  const lookup = (...ids) => request(baseUrl, '/api/v1/chat/plan-write-status', {
+    method: 'POST', body: { write_ids: ids, user_id: USER_B },
+  });
+  const first = 'a'.repeat(32);
+  const second = 'b'.repeat(32);
+  const receipt = {
+    idempotency_key: second, plan_receipt: first, user_id: USER_A,
+    operation: 'plan_write', status: 'completed', status_code: 201,
+  };
+  const rows = fakeSupabase.tables.ai_was_idempotency_keys;
+  rows.push(receipt);
+  assert.equal((await lookup()).status, 400);
+  assert.equal((await lookup('invalid')).status, 400);
+  assert.deepEqual((await lookup(first)).body, { applied: true });
+  assert.deepEqual((await lookup(second)).body, { applied: false });
+  assert.deepEqual((await lookup(first, second)).body, { applied: false });
+  for (const invalid of [
+    { user_id: USER_B }, { status: 'processing' }, { status: 'failed' },
+    { operation: 'profile_update' }, { status_code: 409 }, { status_code: null },
+  ]) {
+    rows.push({ ...receipt, idempotency_key: first, plan_receipt: second, ...invalid });
+    assert.deepEqual((await lookup(first, second)).body, { applied: false });
+    rows.pop();
+  }
+  rows.push({ ...receipt, idempotency_key: first, plan_receipt: second, operation: 'plan_delete', status_code: 200 });
+  assert.deepEqual((await lookup(first, second)).body, { applied: true });
 });
 
 async function main() {
