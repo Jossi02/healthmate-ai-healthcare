@@ -204,6 +204,7 @@ class FakeWAS:
         item_id: str,
         *,
         idempotency_key: str | None = None,
+        receipt_id: str | None = None,
     ) -> None:
         self._ensure_user(user_id)
         updated: list[dict[str, Any]] = []

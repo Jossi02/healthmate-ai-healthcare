@@ -122,15 +122,15 @@ exports.planWriteStatus = async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('ai_was_idempotency_keys')
-      .select('idempotency_key')
+      .select('plan_receipt')
       .eq('user_id', req.user.user_id)
       .in('operation', ['plan_write', 'plan_delete', 'plan_check'])
-      .in('idempotency_key', ids)
+      .in('plan_receipt', ids)
       .eq('status', 'completed')
       .gte('status_code', 200)
       .lte('status_code', 299);
     if (error) throw error;
-    const applied = ids.every(id => data.some(row => row.idempotency_key === id));
+    const applied = ids.every(id => data.some(row => row.plan_receipt === id));
     return res.json({ applied });
   } catch (error) {
     logger.error('Plan write status lookup failed.', logger.errorMetadata(error));

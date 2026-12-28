@@ -34,7 +34,12 @@ async function setup(db) {
       exercise_id bigint not null references public.user_exercise_plans,
       exercise_name text not null, calories integer, is_completed boolean not null
     );
-    grant select, insert, update, delete on public.user_exercise_plans, public.exercise_items to service_role;
+    create table public.user_meal_plans (
+      user_id uuid not null, target_date date not null, food_name text not null,
+      meal_type text not null, calories integer, is_completed boolean not null
+    );
+    grant select, insert, update, delete on public.user_exercise_plans, public.exercise_items,
+      public.user_meal_plans to service_role;
     create function fail_write() returns trigger language plpgsql as $$
     begin
       if current_setting('test.fail_at', true) = tg_table_name || '.' || tg_op then
@@ -55,11 +60,14 @@ async function setup(db) {
   `);
   for (const file of [
     '20260412072732_add_exercise_item_metrics.sql',
+    '20260531090000_add_ai_was_idempotency_keys.sql',
     '20261228090000_replace_workout_plans.sql',
     '20261228090100_add_recommended_exercise.sql',
+    '20261228090200_order_chat_plan_commands.sql',
   ]) {
     await db.exec(fs.readFileSync(path.join(__dirname, '../supabase/migrations', file), 'utf8'));
   }
+  await db.exec('grant select, insert on public.ai_was_idempotency_keys to service_role');
 }
 
 async function test(db) {
@@ -176,11 +184,79 @@ async function test(db) {
   assert.deepEqual(await snapshot(), ambiguous);
 }
 
+async function testOrderedCommands(db) {
+  const date = '2027-02-01';
+  const next = '2027-02-02';
+  const workout = (name, day = date) => ({ day, name, ex_list: [{ exercise_name: name }] });
+  const submit = async (key, order, items, dates = [date], kind = 'workout', owner = user) => {
+    const { rows } = await db.query(
+      'select public.apply_chat_plan_command($1,$2,$3,$4,$5,$6,$7::date[],$8::jsonb) as result',
+      [owner, key, JSON.stringify([kind, items, dates]), 'receipt-' + key, order, kind,
+        dates && '{' + dates.join(',') + '}', items && JSON.stringify(items)]
+    );
+    return rows[0].result;
+  };
+  const plans = async () => (await db.query(
+    'select exercise_id, exercise_type from public.user_exercise_plans where user_id = $1 and target_date >= $2',
+    [user, date]
+  )).rows;
+  const save = (order) => submit('B', order, [workout('NewSwim')]);
+  for (const role of ['anon', 'authenticated']) {
+    await db.exec('set role ' + role);
+    await assert.rejects(() => save(2), { code: '42501' });
+  }
+  await db.exec('set role service_role');
+  const saved = await save(2);
+  assert.equal(saved.status, 200);
+  const latest = await plans();
+  assert.deepEqual(latest.map((p) => p.exercise_type), ['NewSwim']);
+  assert.equal((await submit('A', 1, [workout('OldWalk')])).status, 412);
+  assert.equal((await submit('A', 6, [workout('OldWalk')])).status, 412);
+  assert.equal((await submit('B', 3, [workout('changed')])).status, 409);
+  assert.equal((await submit('batch', 1, [workout('old'), workout('old', next)], [date, next])).status, 412);
+  assert.deepEqual(await save(4), saved);
+  assert.deepEqual(await plans(), latest);
+  await assert.rejects(() => submit('wrong-date', 4, [workout('old')], [next]), { code: '22023' });
+
+  await db.exec("set test.fail_at = 'exercise_items.INSERT'");
+  await assert.rejects(() => submit('C', 3, [workout('fail')]), /injected/);
+  await db.exec('reset test.fail_at');
+  assert.deepEqual(await plans(), latest);
+  await db.exec("set test.fail_at = 'skip_delete'");
+  await assert.rejects(() => submit('skip', 3, null), /Incomplete workout plan deletion/);
+  await db.exec('reset test.fail_at');
+  assert.deepEqual(await plans(), latest);
+  assert.deepEqual((await db.query(
+    'select idempotency_key from public.ai_was_idempotency_keys where status_code = 200'
+  )).rows,
+    [{ idempotency_key: 'B' }]);
+
+  assert.equal((await submit('other', 1, [workout('run')], [date], 'workout', other)).status, 200);
+  assert.equal((await submit('next', 1, [workout('run', next)], [next])).status, 200);
+  const meal = { target_date: date, meal_type: 'lunch', food_name: 'rice', calories: 300 };
+  assert.equal((await submit('meal', 1, [meal], [date], 'diet')).status, 200);
+  const removed = await submit('remove', 3, null);
+  assert.equal(removed.body.deleted_count, 1);
+  assert.equal((await submit('delay', 2, [workout('stale')])).status, 412);
+  assert.deepEqual(await save(5), saved);
+  assert.deepEqual((await plans()).map((p) => p.exercise_type), ['run']);
+  assert.equal((await submit('old-delete', 2, null, null, 'all')).status, 412);
+  const cleared = await submit('clear', 4, null, null, 'all');
+  assert.equal(cleared.body.deleted_diet_count, 1);
+  assert.deepEqual(await plans(), []);
+  assert.equal((await submit('revive', 3, [meal], [date], 'diet')).status, 412);
+  assert.equal((await submit('fresh', 5, [workout('new')])).status, 200);
+  assert.equal((await db.query('select * from public.user_exercise_plans where user_id=$1 and target_date=$2',
+    [other, date])).rows.length, 1);
+}
+
 async function main() {
   const db = new PGlite();
   try {
     await setup(db);
     await test(db);
+    await testOrderedCommands(db);
+    console.log('[chat-plan] replay, receipts, order, rollback and delete barriers passed');
     console.log('[workout-rpcs] permissions, rollback, locks, replacement and recommendations passed');
   } finally {
     await db.close();

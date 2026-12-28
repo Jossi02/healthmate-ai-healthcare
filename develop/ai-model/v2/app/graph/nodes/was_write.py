@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import hashlib
+import time
 import uuid
 from typing import Any, TypedDict
 
@@ -61,6 +62,7 @@ class WriteExecutionResult(TypedDict):
     write_succeeded: bool
     applied_profile_changes: dict[str, Any] | None
     failed_write_types: list[str]
+    plan_rejected: bool
     succeeded_write_ids: list[str]
 
 
@@ -79,11 +81,13 @@ async def execute_was_writes(
     proposed_plan_type: str | None,
     proposed_plan_action: str | None,
     command_id: str | None = None,
+    command_us: int | None = None,
 ) -> WriteExecutionResult:
     """Execute WAS writes and return pending retries plus approval success state."""
 
     del response, today_plan, search_results, modify_plan_context
     command_id = command_id or uuid.uuid4().hex
+    command_us = command_us or time.time_ns() // 1000
 
     pending: list[PendingWrite] = []
     write_succeeded = False
@@ -103,6 +107,7 @@ async def execute_was_writes(
                         user_id,
                         item_id,
                         idempotency_key=write["idempotency_key"],
+                        receipt_id=write["write_id"],
                     )
                     logger.info("plan_check WAS write succeeded: %s", item_id)
                     write_succeeded = True
@@ -116,6 +121,7 @@ async def execute_was_writes(
                 deps=deps,
                 user_id=user_id,
                 command_id=command_id,
+                command_us=command_us,
                 payload=profile_changes,
                 pending=pending,
                 failed_write_types=failed_write_types,
@@ -141,6 +147,7 @@ async def execute_was_writes(
             deps=deps,
             user_id=user_id,
             command_id=command_id,
+            command_us=command_us,
             payload=profile_changes,
             pending=pending,
             failed_write_types=failed_write_types,
@@ -177,6 +184,7 @@ async def execute_was_writes(
                 "write_succeeded": False,
                 "applied_profile_changes": applied_profile_changes,
                 "failed_write_types": failed_write_types,
+                "plan_rejected": len(failed_write_types) > len(pending),
                 "succeeded_write_ids": succeeded_write_ids,
             }
 
@@ -187,6 +195,7 @@ async def execute_was_writes(
                 "write_succeeded": False,
                 "applied_profile_changes": applied_profile_changes,
                 "failed_write_types": failed_write_types,
+                "plan_rejected": len(failed_write_types) > len(pending),
                 "succeeded_write_ids": succeeded_write_ids,
             }
 
@@ -195,7 +204,7 @@ async def execute_was_writes(
             if write_type == "plan_create":
                 # Carry the approval through outbox retries. A generic 409 never authorizes a PUT.
                 plan_payload = {**plan_payload, "on_conflict": "replace"}
-            write = _make_pending_write(user_id, command_id, write_type, plan_payload)
+            write = _make_pending_write(user_id, command_id, write_type, plan_payload, command_us)
             plan_payload = write["payload"]
             try:
                 if write_type == "plan_update":
@@ -216,7 +225,9 @@ async def execute_was_writes(
                     plan_payload.get("plan_type"),
                     exc,
                 )
-                pending.append(write)
+                # A conflicting submission or a superseded version is final.
+                if not exc.is_http_status(409, 412):
+                    pending.append(write)
                 failed_write_types.append(write_type)
 
         plan_write_succeeded = successful_writes == len(plan_payloads) and successful_writes > 0
@@ -226,6 +237,9 @@ async def execute_was_writes(
         "pending": pending,
         "write_succeeded": write_succeeded,
         "applied_profile_changes": applied_profile_changes,
+        # Only permanent plan conflicts are omitted from pending. Count before
+        # deduplicating because a bundle may contain two creates.
+        "plan_rejected": len(failed_write_types) > len(pending),
         "failed_write_types": sorted(set(failed_write_types)),
         "succeeded_write_ids": succeeded_write_ids,
     }
@@ -236,6 +250,7 @@ async def _execute_plan_delete_write(
     deps: NodeDeps,
     user_id: str,
     command_id: str,
+    command_us: int,
     payload: dict[str, Any],
     pending: list[PendingWrite],
     failed_write_types: list[str],
@@ -247,7 +262,7 @@ async def _execute_plan_delete_write(
     if not plan_type or (target_scope != "all" and not target_dates):
         return False
 
-    write = _make_pending_write(user_id, command_id, "plan_delete", payload)
+    write = _make_pending_write(user_id, command_id, "plan_delete", payload, command_us)
     try:
         await deps.was.delete_plan(user_id, write["payload"])
         logger.info("plan_delete WAS write succeeded: %s %s %s", plan_type, target_scope, target_dates)
@@ -255,24 +270,33 @@ async def _execute_plan_delete_write(
         return True
     except ExternalServiceError as exc:
         logger.warning("plan_delete WAS write failed: %s", exc)
-        pending.append(write)
+        if not exc.is_http_status(409, 412):
+            pending.append(write)
         failed_write_types.append("plan_delete")
         return False
 
 
 def _make_pending_write(
-    user_id: str, command_id: str, write_type: str, payload: dict[str, Any]
+    user_id: str, command_id: str, write_type: str, payload: dict[str, Any], command_us: int | None = None
 ) -> PendingWrite:
     # One batch per plan type. The server checks payload equality on replay.
     scope = json.dumps([user_id, command_id, write_type, payload.get("plan_type")])
-    write_id = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
-    clean_payload = {**payload, "_idempotency_key": write_id}
+    key = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
+    clean_payload = {**payload, "_idempotency_key": key}
     clean_payload.pop("idempotency_key", None)
+    write_id = key
+    if write_type.startswith("plan_"):
+        # Distinct payloads of one submission must never share a completion receipt.
+        content = json.dumps(clean_payload, sort_keys=True, separators=(",", ":"))
+        write_id = hashlib.sha256(content.encode("utf-8")).hexdigest()[:32]
+        clean_payload["_receipt_id"] = write_id
+        if write_type != "plan_check":
+            clean_payload["_command_us"] = command_us or time.time_ns() // 1000
     return {
         "write_type": write_type,
         "payload": clean_payload,
         "write_id": write_id,
-        "idempotency_key": write_id,
+        "idempotency_key": key,
     }
 
 

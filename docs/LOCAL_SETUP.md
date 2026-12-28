@@ -44,10 +44,23 @@ AI v2는 version lower bound 중심의 `requirements.txt`를 사용하고 Python
 
 - [`develop/backend-api/supabase/migrations`](../develop/backend-api/supabase/migrations)
 
-기존 스키마에서 운동 계획을 교체하거나 추천 운동을 추가하려면 Backend를 시작하기 전에
-`20261228090000_replace_workout_plans.sql`과 `20261228090100_add_recommended_exercise.sql`을 순서대로 적용합니다.
-두 함수는 Backend의 `service_role`로 호출합니다. 함수가 없으면 기존 계획을 보호하기 위해 해당 쓰기가 실패합니다.
-채팅에서 저장 대기 중인 요청의 완료 여부를 확인하려면 `20260531090000_add_ai_was_idempotency_keys.sql`의 처리 기록 테이블도 필요합니다.
+기존 스키마에서 `20260531090000_add_ai_was_idempotency_keys.sql`의 처리 기록 테이블과
+`user_meal_plans.calories` 열을 확인하고 Backend 시작 전에 다음 마이그레이션을 순서대로 적용합니다.
+
+1. `20261228090000_replace_workout_plans.sql`
+2. `20261228090100_add_recommended_exercise.sql`
+3. `20261228090200_order_chat_plan_commands.sql`
+
+세 함수는 Backend의 `service_role`로 호출합니다. 함수가 없으면 해당 쓰기는 실패합니다.
+기존 AI 작업을 중지하고 대기열을 확인한 뒤 Backend, AI v2, Frontend 순으로 업데이트합니다.
+이전 버전의 대기열에 남은 생성·수정·삭제는 순서를 판단할 수 없어 자동 재실행하지 않습니다.
+최신 일정과 비교한 후 필요한 작업만 새 요청으로 제출하세요.
+
+AI v2는 채팅 요청을 수신한 시각을 마이크로초 단위로 기록하고 대기열에서 이 값을 유지합니다.
+AI 서버가 여러 대라면 시계를 동기화하세요. DB는 같은 사용자의 채팅 변경 중 종류와 날짜가
+겹치는 요청을 비교합니다. 삭제를 포함한 최신 기록과 시각이 같거나 오래된 다른 요청은
+묶음 전체를 거절합니다. 수동 캘린더 편집은 이 순서 비교에 포함되지 않습니다.
+처리 기록을 정리할 때는 재시도 가능한 기간 동안 최신 변경과 삭제 기록을 보존하세요.
 
 DB 함수의 롤백과 실행 권한을 별도로 검사하려면 `develop/backend-api`에서
 `node scripts/test_workout_rpcs.js`를 실행합니다. 이 선택 검사는 Node가 `@electric-sql/pglite`를

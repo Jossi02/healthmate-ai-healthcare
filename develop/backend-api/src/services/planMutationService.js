@@ -568,7 +568,12 @@ async function replaceDietPlans(supabase, userId, normalizedItems = []) {
   return createdItems;
 }
 
+function chatDietRows(userId, items) {
+  return expandDietPlanItems(items).map(item => buildDietInsertPayload(userId, item));
+}
+
 module.exports = {
+  chatDietRows,
   createDietPlans,
   createWorkoutPlans,
   deleteDietPlansByIds,

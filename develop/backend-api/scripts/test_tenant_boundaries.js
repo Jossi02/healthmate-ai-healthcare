@@ -666,34 +666,55 @@ scenario('chat forwards the client command ID with the authenticated user', asyn
   assert.equal(outboundRequests[0].payload.client_user_message_id, 'turn-1');
 });
 
-scenario('only approved date conflicts replace plans and replays are idempotent', async (baseUrl) => {
-  let replacements = 0;
-  fakeSupabase.rpc = async (name, { p_user_id, p_items }) => {
-    assert.equal(name, 'replace_workout_plans');
-    assert.equal(p_user_id, USER_A);
-    replacements++;
-    return { data: [{ plan: { exercise_id: 123 }, exercise_items: p_items[0].ex_list }] };
+scenario('ordered chat writes cannot fall back to unguarded replacement', async (baseUrl) => {
+  const calls = [];
+  fakeSupabase.rpc = async (name, args) => {
+    assert.equal(name, 'apply_chat_plan_command');
+    assert.equal(args.p_user_id, USER_A);
+    calls.push(args);
+    const status = args.p_key === 'stale' ? 412 : args.p_key === 'conflict' ? 409 : 200;
+    return { data: { status, body: { status } } };
   };
-  const create = (key, extra = {}) => request(baseUrl, `/api/plan/create/${USER_A}`, {
-    method: 'POST', internal: true,
+  const write = (action, method, extra = {}) => request(baseUrl, `/api/plan/${action}/${USER_A}`, {
+    method, internal: true,
     body: {
-      plan_type: 'workout', _idempotency_key: key,
+      plan_type: 'workout', _idempotency_key: 'submit',
       items: [{ day: '2026-08-31', name: 'walk', ex_list: [{ exercise_name: 'walk' }] }],
       ...extra,
     },
   });
+  const create = (extra) => write('create', 'POST', extra);
+  const meta = { _command_us: 42, _receipt_id: 'a'.repeat(32) };
+  const approved = { on_conflict: 'replace', ...meta };
   try {
-    const approved = { on_conflict: 'replace' };
-    assert.equal((await create('first')).status, 409);
-    assert.equal((await create('first', approved)).status, 409);
-    assert.equal(replacements, 0);
-    const saved = await create('second', approved);
-    assert.equal(saved.status, 200);
-    assert.deepEqual(await create('second', approved), saved);
-    assert.equal(replacements, 1);
-    fakeSupabase.tables.user_exercise_plans = [];
-    assert.equal((await create('empty-day', approved)).status, 200);
-    assert.equal(replacements, 2);
+    assert.equal((await create({ _idempotency_key: 'unapproved' })).status, 409);
+    assert.equal((await create({ on_conflict: 'replace' })).status, 412);
+    assert.equal((await create({ ...approved, _command_us: -1 })).status, 412);
+    assert.equal(calls.length, 0);
+    assert.equal((await create(approved)).status, 200);
+    assert.equal(calls[0].p_key, 'submit');
+    assert.equal(calls[0].p_order, 42);
+    assert.equal(calls[0].p_receipt, meta._receipt_id);
+    assert.deepEqual(calls[0].p_dates, ['2026-08-31']);
+    assert.equal(calls[0].p_items[0].name, 'walk');
+    assert.equal((await create({ ...approved, _command_us: 43 })).status, 200);
+    assert.equal(calls[0].p_hash, calls[1].p_hash);
+    assert.equal((await create({ ...approved, _idempotency_key: 'stale' })).status, 412);
+    assert.equal((await create({ ...approved, _idempotency_key: 'conflict' })).status, 409);
+    assert.equal((await write('update', 'PUT', {
+      ...meta, plan_type: 'diet', items: [{ day: '2026-09-01', name: 'Lunch', detail: 'rice' }],
+    })).status, 200);
+    assert.equal(calls.at(-1).p_items[0].food_name, 'rice');
+    assert.equal(calls.at(-1).p_items[0].target_date, '2026-09-01');
+    assert.equal((await write('delete', 'DELETE', {
+      ...meta, plan_type: 'all', target_scope: 'all',
+    })).status, 200);
+    assert.equal(calls.at(-1).p_kind, 'all');
+    assert.equal(calls.at(-1).p_dates, null);
+    assert.equal(calls.at(-1).p_items, null);
+    fakeSupabase.rpc = async () => ({ error: new Error('offline') });
+    assert.equal((await create(approved)).status, 500);
+    assert.ok(fakeSupabase.tables.user_exercise_plans.length);
   } finally {
     delete fakeSupabase.rpc;
   }
@@ -706,23 +727,25 @@ scenario('all plan receipts must belong to the user and be successful', async (b
   const first = 'a'.repeat(32);
   const second = 'b'.repeat(32);
   const receipt = {
-    idempotency_key: first, user_id: USER_A, operation: 'plan_write', status: 'completed', status_code: 201,
+    idempotency_key: second, plan_receipt: first, user_id: USER_A,
+    operation: 'plan_write', status: 'completed', status_code: 201,
   };
   const rows = fakeSupabase.tables.ai_was_idempotency_keys;
   rows.push(receipt);
   assert.equal((await lookup()).status, 400);
   assert.equal((await lookup('invalid')).status, 400);
   assert.deepEqual((await lookup(first)).body, { applied: true });
+  assert.deepEqual((await lookup(second)).body, { applied: false });
   assert.deepEqual((await lookup(first, second)).body, { applied: false });
   for (const invalid of [
     { user_id: USER_B }, { status: 'processing' }, { status: 'failed' },
     { operation: 'profile_update' }, { status_code: 409 }, { status_code: null },
   ]) {
-    rows.push({ ...receipt, idempotency_key: second, ...invalid });
+    rows.push({ ...receipt, idempotency_key: first, plan_receipt: second, ...invalid });
     assert.deepEqual((await lookup(first, second)).body, { applied: false });
     rows.pop();
   }
-  rows.push({ ...receipt, idempotency_key: second, operation: 'plan_delete', status_code: 200 });
+  rows.push({ ...receipt, idempotency_key: first, plan_receipt: second, operation: 'plan_delete', status_code: 200 });
   assert.deepEqual((await lookup(first, second)).body, { applied: true });
 });
 

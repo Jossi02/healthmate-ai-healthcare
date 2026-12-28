@@ -74,7 +74,8 @@ async def enqueue_was_outbox(
                 "  status = CASE WHEN was_outbox.status = 'succeeded' THEN was_outbox.status ELSE 'pending' END,"
                 "  session_id = excluded.session_id,"
                 "  trace_id = excluded.trace_id,"
-                "  payload_json = excluded.payload_json,"
+                "  payload_json = CASE WHEN was_outbox.write_type IN ('plan_create','plan_update','plan_delete') "
+                "    THEN was_outbox.payload_json ELSE excluded.payload_json END,"
                 "  updated_at = datetime('now')",
                 (
                     write_id,
@@ -178,7 +179,10 @@ async def replay_due_was_outbox(
             succeeded += 1
         except Exception as exc:
             failed += 1
-            await _mark_was_outbox_failed(db_path, write_id, attempt_count, exc)
+            terminal = write_type in {"plan_create", "plan_update", "plan_delete"} and (
+                isinstance(exc, ExternalServiceError) and exc.is_http_status(409, 412)
+            )
+            await _mark_was_outbox_failed(db_path, write_id, attempt_count, exc, terminal=terminal)
     await prune_was_outbox(db_path)
     return {"attempted": len(rows), "succeeded": succeeded, "failed": failed}
 
@@ -207,12 +211,17 @@ async def execute_outbox_write(deps: NodeDeps, user_id: str, write: dict[str, An
     if not isinstance(payload, dict):
         raise ExternalServiceError(service="WAS", message=f"Outbox payload must be an object: {write_type}")
     idempotency_key = payload.get("_idempotency_key") or payload.get("idempotency_key")
+    if write_type in {"plan_create", "plan_update", "plan_delete"} and not payload.get("_command_us"):
+        # A legacy retry cannot prove it predates a replacement or a deletion.
+        raise ExternalServiceError(service="WAS", message="Unversioned plan retry", status_code=412)
     if write_type == "profile":
         await deps.was.put_user_profile(user_id, payload)
     elif write_type == "plan_check":
         if "item_id" not in payload:
             raise ExternalServiceError(service="WAS", message="plan_check outbox payload missing item_id")
-        await deps.was.put_plan_check(user_id, payload["item_id"], idempotency_key=idempotency_key)
+        await deps.was.put_plan_check(
+            user_id, payload["item_id"], idempotency_key=idempotency_key, receipt_id=payload.get("_receipt_id")
+        )
     elif write_type == "plan_create":
         await deps.was.post_plan_create(user_id, payload)
     elif write_type == "plan_update":
@@ -228,11 +237,13 @@ async def _mark_was_outbox_failed(
     write_id: str,
     attempt_count: int,
     exc: Exception,
+    *,
+    terminal: bool = False,
 ) -> None:
     safe_attempt_count = _safe_attempt_count(attempt_count)
     next_attempt_count = safe_attempt_count + 1
     error_text = str(exc)[:1000]
-    if next_attempt_count >= _MAX_OUTBOX_ATTEMPTS:
+    if terminal or next_attempt_count >= _MAX_OUTBOX_ATTEMPTS:
         async with aiosqlite.connect(db_path) as db:
             await db.execute(
                 "UPDATE was_outbox SET "

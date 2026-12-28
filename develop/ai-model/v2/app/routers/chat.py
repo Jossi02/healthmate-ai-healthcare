@@ -787,6 +787,8 @@ async def chat(
     trace_store = request.app.state.trace_store
     settings = get_settings()
 
+    # Capture submission order before generation or retries can reorder turns.
+    command_us = time.time_ns() // 1000
     session_id = req.session_id or str(uuid.uuid4())
     checkpoint_thread_id = _checkpoint_thread_id(req.user_id, session_id)
     trace_id = trace_store.start_trace(
@@ -1011,6 +1013,7 @@ async def chat(
             "trace_store": trace_store,
             "trace_id": trace_id,
             "command_id": json.dumps([session_id, req.client_user_message_id or trace_id]),
+            "command_us": command_us,
             "user_id": req.user_id,
             "intent": intent,
             "response": response_text,
@@ -1045,6 +1048,12 @@ async def chat(
                 and not sync_write_result["pending"]
             )
             was_write_status = _was_write_status(sync_write_result, mode="sync")
+            if result.get("record_type") == "plan_delete" and not plan_sync_applied:
+                response_text = (
+                    "삭제 요청을 거절했어요. 최신 일정을 확인해 주세요."
+                    if sync_write_result.get("plan_rejected")
+                    else "삭제를 아직 확인하지 못했어요. 잠시 후 일정을 확인해 주세요."
+                )
         elif _has_was_write_work(
             intent=intent,
             record_type=result.get("record_type"),
@@ -1140,6 +1149,7 @@ async def _was_write_and_save_pending(
     checkpoint_db_path: str | None = None,
     session_id: str | None = None,
     command_id: str | None = None,
+    command_us: int | None = None,
 ) -> None:
     token = bind_trace(trace_id)
     try:
@@ -1153,6 +1163,7 @@ async def _was_write_and_save_pending(
         write_result = await execute_was_writes(
             deps=deps,
             command_id=command_id,
+            command_us=command_us,
             user_id=user_id,
             intent=intent,
             response=response,
@@ -1205,6 +1216,7 @@ async def _run_sync_was_write(
     checkpoint_db_path: str | None = None,
     session_id: str | None = None,
     command_id: str | None = None,
+    command_us: int | None = None,
 ) -> dict[str, Any]:
     trace_store.record_event(
         trace_id,
@@ -1216,6 +1228,7 @@ async def _run_sync_was_write(
     write_result = await execute_was_writes(
         deps=deps,
         command_id=command_id,
+        command_us=command_us,
         user_id=user_id,
         intent=intent,
         response=response,
@@ -1517,7 +1530,8 @@ def _was_write_status(
         "pending_write_types": _pending_write_types(pending),
         "pending_plan_write_ids": [
             write["write_id"] for write in pending
-            if write_result and isinstance(write, dict) and write.get("write_id")
+            if write_result and not write_result.get("plan_rejected")
+            and isinstance(write, dict) and write.get("write_id")
             and write.get("write_type") in {"plan_create", "plan_update", "plan_delete", "plan_check"}
         ],
         "failed_write_types": _safe_list(write_result.get("failed_write_types")) if write_result else [],
@@ -1533,6 +1547,8 @@ def _approval_response_for_write_status(
 ) -> str:
     pending = _safe_list(write_result.get("pending"))
     succeeded = bool(write_result.get("write_succeeded"))
+    if write_result.get("plan_rejected"):
+        return "더 최근 변경이 있거나 요청 내용이 달라 저장을 완료하지 못했어요. 최신 일정을 확인해 주세요."
     if not pending and succeeded:
         return response_text
 
