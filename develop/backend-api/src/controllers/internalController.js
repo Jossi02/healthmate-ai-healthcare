@@ -948,6 +948,12 @@ exports.createPlan = async (req, res) => {
     idempotency = await beginIdempotency(req, res, userId, 'plan_write');
     if (idempotency.handled) return;
 
+    // Approved writes are upserts, even on an empty date. The workout RPC
+    // locks the date before reading or changing it.
+    if (req.body.on_conflict === 'replace') {
+      return await replacePlan(res, idempotency, userId, planType, normalizedItems);
+    }
+
     const targetDates = dedupeDates(normalizedItems);
     const conflictDates = await planMutationService.loadExistingConflictDates(
       supabase,
@@ -981,6 +987,19 @@ exports.createPlan = async (req, res) => {
   }
 };
 
+async function replacePlan(res, idempotency, userId, planType, normalizedItems) {
+  const updated = planType === 'workout'
+    ? await planMutationService.replaceWorkoutPlans(supabase, userId, normalizedItems)
+    : await planMutationService.replaceDietPlans(supabase, userId, normalizedItems);
+
+  return sendWithIdempotency(res, idempotency, 200, {
+    status: 'success',
+    plan_type: planType,
+    replaced_dates: dedupeDates(normalizedItems),
+    updated_count: updated.length,
+  });
+}
+
 // PUT /api/plan/update/:user_id
 exports.updatePlan = async (req, res) => {
   let idempotency = null;
@@ -1000,21 +1019,9 @@ exports.updatePlan = async (req, res) => {
       return res.status(400).json({ error: 'plan_type and valid items are required.' });
     }
 
-    const targetDates = dedupeDates(normalizedItems);
-
     idempotency = await beginIdempotency(req, res, userId, 'plan_write');
     if (idempotency.handled) return;
-
-    const updated = planType === 'workout'
-      ? await planMutationService.replaceWorkoutPlans(supabase, userId, normalizedItems)
-      : await planMutationService.replaceDietPlans(supabase, userId, normalizedItems);
-
-    return sendWithIdempotency(res, idempotency, 200, {
-      status: 'success',
-      plan_type: planType,
-      replaced_dates: targetDates,
-      updated_count: updated.length,
-    });
+    return await replacePlan(res, idempotency, userId, planType, normalizedItems);
   } catch (error) {
     await failIdempotency(idempotency, error);
     logger.error('Internal updatePlan error.', logger.errorMetadata(error));

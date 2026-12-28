@@ -640,84 +640,31 @@ exports.addRecommendedExercise = async (req, res) => {
       return res.status(400).json({ error: 'target_date and exercise_name are required.' });
     }
 
-    const { data: parentPlan, error: parentError } = await supabase
-      .from('user_exercise_plans')
-      .select('*')
-      .eq('user_id', userId)
-      .eq('target_date', targetDate)
-      .eq('exercise_type', exerciseType)
-      .maybeSingle();
-
-    if (parentError) throw parentError;
-
-    let plan = parentPlan;
-    if (!plan) {
-      const { data: createdPlan, error } = await supabase
-        .from('user_exercise_plans')
-        .insert({
-          user_id: userId,
-          exercise_type: exerciseType,
-          total_calories: calories,
-          status: 0,
-          target_date: targetDate,
-        })
-        .select('*')
-        .single();
-
-      if (error) throw error;
-      plan = createdPlan;
-    } else {
-      const normalizedExerciseName = normalizeRecommendationName(exerciseName);
-      const { data: existingItems, error: existingItemError } = await supabase
-        .from('exercise_items')
-        .select('*')
-        .eq('exercise_id', plan.exercise_id);
-
-      if (existingItemError) throw existingItemError;
-      const existingItem = (existingItems || []).find(
-        (item) => normalizeRecommendationName(item.exercise_name) === normalizedExerciseName
-      );
-      if (existingItem) {
-        return res.json({
-          message: 'Recommended exercise already exists.',
-          already_exists: true,
-          parent_plan: plan,
-          item: existingItem,
-        });
-      }
-
-      const { data: updatedPlan, error } = await supabase
-        .from('user_exercise_plans')
-        .update({
-          total_calories: Number(plan.total_calories || 0) + calories,
-        })
-        .eq('exercise_id', plan.exercise_id)
-        .select('*')
-        .single();
-
-      if (error) throw error;
-      plan = updatedPlan;
+    const { data, error } = await supabase.rpc('add_recommended_exercise', {
+      p_user_id: userId,
+      p_target_date: targetDate,
+      p_exercise_type: exerciseType,
+      p_exercise_name: exerciseName,
+      p_calories: calories,
+      p_target_sets: targetSets ?? null,
+      p_duration_minutes: durationMinutes ?? null,
+    });
+    if (error) throw error;
+    if (
+      typeof data?.already_exists !== 'boolean' ||
+      data.parent_plan?.exercise_id == null ||
+      data.item?.exercise_id !== data.parent_plan.exercise_id
+    ) {
+      throw new Error('Invalid add_recommended_exercise result');
     }
 
-    const { data: item, error: itemError } = await supabase
-      .from('exercise_items')
-      .insert({
-        exercise_id: plan.exercise_id,
-        exercise_name: exerciseName,
-        calories,
-        target_sets: targetSets,
-        duration_minutes: durationMinutes,
-        is_completed: false,
-      })
-      .select('*')
-      .single();
-
-    if (itemError) throw itemError;
-
     return res.json({
-      message: 'Recommended exercise added successfully.',
-      parent_plan: plan,
-      item,
+      message: data.already_exists
+        ? 'Recommended exercise already exists.'
+        : 'Recommended exercise added successfully.',
+      ...(data.already_exists ? { already_exists: true } : {}),
+      parent_plan: data.parent_plan,
+      item: data.item,
     });
   } catch (error) {
     logger.error('Recommended exercise add error.', error);

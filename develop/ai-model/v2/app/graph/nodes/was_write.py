@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import hashlib
+import uuid
 from typing import Any, TypedDict
 
 from app.core.exceptions import ExternalServiceError
@@ -77,10 +78,12 @@ async def execute_was_writes(
     proposed_plan: list[dict] | None,
     proposed_plan_type: str | None,
     proposed_plan_action: str | None,
+    command_id: str | None = None,
 ) -> WriteExecutionResult:
     """Execute WAS writes and return pending retries plus approval success state."""
 
     del response, today_plan, search_results, modify_plan_context
+    command_id = command_id or uuid.uuid4().hex
 
     pending: list[PendingWrite] = []
     write_succeeded = False
@@ -94,7 +97,7 @@ async def execute_was_writes(
         if record_type == "plan_check":
             item_id = profile_changes.get("item_id")
             if item_id:
-                write = _make_pending_write(user_id, "plan_check", profile_changes)
+                write = _make_pending_write(user_id, command_id, "plan_check", profile_changes)
                 try:
                     await deps.was.put_plan_check(
                         user_id,
@@ -112,6 +115,7 @@ async def execute_was_writes(
             delete_succeeded = await _execute_plan_delete_write(
                 deps=deps,
                 user_id=user_id,
+                command_id=command_id,
                 payload=profile_changes,
                 pending=pending,
                 failed_write_types=failed_write_types,
@@ -119,7 +123,7 @@ async def execute_was_writes(
             )
             write_succeeded = delete_succeeded
         elif record_type == "profile":
-            write = _make_pending_write(user_id, "profile", profile_changes)
+            write = _make_pending_write(user_id, command_id, "profile", profile_changes)
             try:
                 await deps.was.put_user_profile(user_id, write["payload"])
                 logger.info("profile WAS write succeeded")
@@ -136,6 +140,7 @@ async def execute_was_writes(
         mixed_delete_succeeded = await _execute_plan_delete_write(
             deps=deps,
             user_id=user_id,
+            command_id=command_id,
             payload=profile_changes,
             pending=pending,
             failed_write_types=failed_write_types,
@@ -187,31 +192,16 @@ async def execute_was_writes(
 
         successful_writes = 0
         for plan_payload in plan_payloads:
-            write = _make_pending_write(user_id, write_type, plan_payload)
+            if write_type == "plan_create":
+                # Carry the approval through outbox retries. A generic 409 never authorizes a PUT.
+                plan_payload = {**plan_payload, "on_conflict": "replace"}
+            write = _make_pending_write(user_id, command_id, write_type, plan_payload)
             plan_payload = write["payload"]
             try:
                 if write_type == "plan_update":
-                    try:
-                        await deps.was.put_plan_update(user_id, plan_payload)
-                    except ExternalServiceError as exc:
-                        if not exc.is_http_status(404):
-                            raise
-                        logger.info(
-                            "approval WAS update missed existing plan; retrying as create (%s)",
-                            plan_payload.get("plan_type"),
-                        )
-                        await deps.was.post_plan_create(user_id, plan_payload)
+                    await deps.was.put_plan_update(user_id, plan_payload)
                 else:
-                    try:
-                        await deps.was.post_plan_create(user_id, plan_payload)
-                    except ExternalServiceError as exc:
-                        if not exc.is_http_status(409):
-                            raise
-                        logger.info(
-                            "approval WAS create conflicted; retrying as update (%s)",
-                            plan_payload.get("plan_type"),
-                        )
-                        await deps.was.put_plan_update(user_id, plan_payload)
+                    await deps.was.post_plan_create(user_id, plan_payload)
                 logger.info(
                     "approval WAS write succeeded (%s:%s)",
                     write_type,
@@ -245,6 +235,7 @@ async def _execute_plan_delete_write(
     *,
     deps: NodeDeps,
     user_id: str,
+    command_id: str,
     payload: dict[str, Any],
     pending: list[PendingWrite],
     failed_write_types: list[str],
@@ -256,7 +247,7 @@ async def _execute_plan_delete_write(
     if not plan_type or (target_scope != "all" and not target_dates):
         return False
 
-    write = _make_pending_write(user_id, "plan_delete", payload)
+    write = _make_pending_write(user_id, command_id, "plan_delete", payload)
     try:
         await deps.was.delete_plan(user_id, write["payload"])
         logger.info("plan_delete WAS write succeeded: %s %s %s", plan_type, target_scope, target_dates)
@@ -269,26 +260,20 @@ async def _execute_plan_delete_write(
         return False
 
 
-def _make_pending_write(user_id: str, write_type: str, payload: dict[str, Any]) -> PendingWrite:
-    clean_payload = dict(payload or {})
-    write_id = _stable_write_id(user_id, write_type, clean_payload)
-    clean_payload.setdefault("_idempotency_key", write_id)
+def _make_pending_write(
+    user_id: str, command_id: str, write_type: str, payload: dict[str, Any]
+) -> PendingWrite:
+    # One batch per plan type. The server checks payload equality on replay.
+    scope = json.dumps([user_id, command_id, write_type, payload.get("plan_type")])
+    write_id = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
+    clean_payload = {**payload, "_idempotency_key": write_id}
+    clean_payload.pop("idempotency_key", None)
     return {
         "write_type": write_type,
         "payload": clean_payload,
         "write_id": write_id,
         "idempotency_key": write_id,
     }
-
-
-def _stable_write_id(user_id: str, write_type: str, payload: dict[str, Any]) -> str:
-    payload_without_key = {
-        key: value
-        for key, value in (payload or {}).items()
-        if key not in {"_idempotency_key", "idempotency_key"}
-    }
-    encoded = json.dumps(payload_without_key, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(f"{user_id}:{write_type}:{encoded}".encode("utf-8")).hexdigest()[:32]
 
 
 async def _extract_plan_from_response(deps: NodeDeps, response: str) -> dict | None:

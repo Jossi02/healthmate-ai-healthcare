@@ -30,6 +30,7 @@ import {
   type AiPersonaId,
   resolveVisiblePersona,
 } from "@/lib/personas";
+import { watchPlanWrites } from "./planSync";
 import { usePlan } from "../context/PlanContext";
 
 type FeedbackRating = "up" | "down";
@@ -46,7 +47,7 @@ type Message = {
   role: "user" | "assistant";
   content: string;
   isStreaming?: boolean;
-  syncPending?: boolean;
+  pendingWriteIds?: string[];
   syncFailed?: boolean;
   clientMessageId?: string;
   sessionId?: string;
@@ -140,6 +141,43 @@ function createWelcomeMessages(): Message[] {
   ];
 }
 
+function PendingPlanSync({ messageId, writeIds, onFinish }: {
+  messageId: string;
+  writeIds: string[];
+  onFinish: (id: string, synced: boolean) => void;
+}) {
+  const { fetchPlans } = usePlan();
+
+  useEffect(() => {
+    return watchPlanWrites(
+      async (signal) => {
+        const token = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+        if (!token) return false;
+        const response = await fetch(buildApiUrl("/api/v1/chat/plan-write-status"), {
+          method: "POST",
+          signal,
+          headers: {
+            "Content-Type": "application/json",
+            "ngrok-skip-browser-warning": "true",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ write_ids: writeIds }),
+        });
+        return response.ok && (await response.json()).applied === true;
+      },
+      () => fetchPlans({ trackChanges: true }),
+      (synced) => onFinish(messageId, synced)
+    );
+  }, [fetchPlans, messageId, onFinish, writeIds]);
+
+  return (
+    <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-[11px] font-bold text-amber-700">
+      <Loader2 className="h-3 w-3 animate-spin" />
+      <span>{CHAT_SYNC_PENDING_LABEL}</span>
+    </div>
+  );
+}
+
 export default function ChatPage() {
   const router = useRouter();
   const { fetchPlans, isUserLoading, userData } = usePlan();
@@ -161,7 +199,6 @@ export default function ChatPage() {
     isSubmitting: boolean;
   } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const pendingSyncTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const selectedPersona = resolveVisiblePersona(userData?.selected_ai_persona);
   const showFeedbackControls = true;
   const personaConversation = resolveVisiblePersona(
@@ -454,17 +491,10 @@ export default function ChatPage() {
     scrollToBottom();
   }, [messages, isLoading]);
 
-  useEffect(() => {
-    return () => {
-      pendingSyncTimersRef.current.forEach((timer) => clearTimeout(timer));
-      pendingSyncTimersRef.current = [];
-    };
-  }, []);
-
   const simulateStreamingResponse = async (
     fullText: string,
     metadata?: Partial<
-      Pick<Message, "clientMessageId" | "sessionId" | "userMessage" | "intent" | "syncPending">
+      Pick<Message, "clientMessageId" | "sessionId" | "userMessage" | "intent" | "pendingWriteIds">
     >
   ) => {
     const messageId = metadata?.clientMessageId || Date.now().toString();
@@ -475,7 +505,7 @@ export default function ChatPage() {
         role: "assistant",
         content: "",
         isStreaming: true,
-        syncPending: metadata?.syncPending === true,
+        pendingWriteIds: metadata?.pendingWriteIds,
         syncFailed: false,
         clientMessageId: metadata?.clientMessageId,
         sessionId: metadata?.sessionId,
@@ -533,48 +563,15 @@ export default function ChatPage() {
       );
   };
 
-  const clearPendingSyncTimers = useCallback(() => {
-    pendingSyncTimersRef.current.forEach((timer) => clearTimeout(timer));
-    pendingSyncTimersRef.current = [];
-  }, []);
-
-  const markMessageSynced = useCallback((messageId: string) => {
+  const finishPlanSync = useCallback((messageId: string, synced: boolean) => {
     setMessages((prev) =>
       prev.map((message) =>
         message.id === messageId
-          ? { ...message, syncPending: false, syncFailed: false }
+          ? { ...message, pendingWriteIds: undefined, syncFailed: !synced }
           : message
       )
     );
   }, []);
-
-  const markMessageSyncFailed = useCallback((messageId: string) => {
-    setMessages((prev) =>
-      prev.map((message) =>
-        message.id === messageId
-          ? { ...message, syncPending: false, syncFailed: true }
-          : message
-      )
-    );
-  }, []);
-
-  const schedulePendingPlanRefresh = useCallback(
-    (messageId: string) => {
-      clearPendingSyncTimers();
-      [2500, 6000, 12000, 20000].forEach((delay, index, delays) => {
-        const timer = setTimeout(async () => {
-          const synced = await fetchPlans({ trackChanges: true });
-          if (synced) {
-            markMessageSynced(messageId);
-          } else if (index === delays.length - 1) {
-            markMessageSyncFailed(messageId);
-          }
-        }, delay);
-        pendingSyncTimersRef.current.push(timer);
-      });
-    },
-    [clearPendingSyncTimers, fetchPlans, markMessageSyncFailed, markMessageSynced]
-  );
 
   const submitFeedback = async (
     message: Message,
@@ -824,7 +821,7 @@ export default function ChatPage() {
         data.response || data.answer || data.message || CHAT_FALLBACK_MESSAGE;
       const intent = typeof data.intent === "string" ? data.intent : null;
       const planSyncApplied = data.plan_sync_applied === true;
-      const syncPending = Number(data.pending_writes_count || 0) > 0;
+      const pendingWriteIds = data.was_write_status?.pending_plan_write_ids;
 
       if (planSyncApplied) {
         void fetchPlans({ trackChanges: true });
@@ -839,15 +836,8 @@ export default function ChatPage() {
         sessionId: effectiveSessionId || undefined,
         userMessage,
         intent,
-        syncPending,
+        pendingWriteIds: Array.isArray(pendingWriteIds) && pendingWriteIds.length ? pendingWriteIds : undefined,
       });
-      if (syncPending) {
-        schedulePendingPlanRefresh(
-          typeof data.client_message_id === "string"
-            ? data.client_message_id
-            : assistantMessageId
-        );
-      }
       void loadThreadList(token);
     } catch (error) {
       console.error("Chat API Error:", error);
@@ -1122,12 +1112,13 @@ export default function ChatPage() {
                 >
                   <p className="whitespace-pre-wrap">{message.content}</p>
                   {message.role === "assistant" &&
-                    message.syncPending &&
+                    message.pendingWriteIds &&
                     !message.isStreaming && (
-                      <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-[11px] font-bold text-amber-700">
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                        <span>{CHAT_SYNC_PENDING_LABEL}</span>
-                      </div>
+                      <PendingPlanSync
+                        messageId={message.id}
+                        writeIds={message.pendingWriteIds}
+                        onFinish={finishPlanSync}
+                      />
                     )}
                   {message.role === "assistant" &&
                     message.syncFailed &&

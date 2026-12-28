@@ -518,26 +518,30 @@ async function createDietPlans(supabase, userId, normalizedItems = []) {
 }
 
 async function replaceWorkoutPlans(supabase, userId, normalizedItems = []) {
-  const targetDates = dedupeDates(normalizedItems);
-  const existingExerciseIds = await loadExistingWorkoutPlanIdsForDates(supabase, userId, targetDates);
-  const createdItems = await createWorkoutPlans(supabase, userId, normalizedItems);
+  if (normalizedItems.length === 0) return [];
 
-  try {
-    await deleteWorkoutPlansByIds(supabase, userId, existingExerciseIds);
-  } catch (error) {
-    const createdExerciseIds = createdItems
-      .map((item) => item.plan?.exercise_id)
-      .filter(Boolean);
+  // A missing migration must fail the request. Separate writes cannot restore deleted items.
+  const { data, error } = await supabase.rpc('replace_workout_plans', {
+    p_user_id: userId,
+    p_items: normalizedItems,
+  });
 
-    try {
-      await deleteWorkoutPlansByIds(supabase, userId, createdExerciseIds);
-    } catch (rollbackError) {
-      error.rollbackError = rollbackError;
-    }
-    throw error;
+  if (error) throw error;
+  if (!Array.isArray(data) || data.length !== normalizedItems.length) {
+    throw new Error('Invalid replace_workout_plans result');
   }
 
-  return createdItems;
+  return data.map((row, index) => {
+    const item = normalizedItems[index];
+    if (
+      row?.plan?.exercise_id == null ||
+      !Array.isArray(row.exercise_items) ||
+      row.exercise_items.length !== item.ex_list.length
+    ) {
+      throw new Error('Invalid replace_workout_plans result');
+    }
+    return { ...item, plan: row.plan, exercise_items: row.exercise_items };
+  });
 }
 
 async function replaceDietPlans(supabase, userId, normalizedItems = []) {

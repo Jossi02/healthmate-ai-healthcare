@@ -60,6 +60,7 @@ exports.sendMessage = async (req, res) => {
       user_id: userId,
       user_message: userMessage,
       session_id: sessionId,
+      ...(clientUserMessageId && { client_user_message_id: clientUserMessageId }),
     };
 
     const response = await axios.post(`${FASTAPI_URL}/chat`, payload, {
@@ -106,6 +107,34 @@ exports.sendMessage = async (req, res) => {
     return res.status(500).json({
       error: 'Failed to process chat request.',
     });
+  }
+};
+
+// POST /api/v1/chat/plan-write-status
+exports.planWriteStatus = async (req, res) => {
+  const ids = req.body?.write_ids;
+  // A turn can contain a deletion plus one workout and one diet batch.
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > 3
+      || !ids.every(id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id))) {
+    return res.status(400).json({ error: 'Invalid plan write IDs.' });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('ai_was_idempotency_keys')
+      .select('idempotency_key')
+      .eq('user_id', req.user.user_id)
+      .in('operation', ['plan_write', 'plan_delete', 'plan_check'])
+      .in('idempotency_key', ids)
+      .eq('status', 'completed')
+      .gte('status_code', 200)
+      .lte('status_code', 299);
+    if (error) throw error;
+    const applied = ids.every(id => data.some(row => row.idempotency_key === id));
+    return res.json({ applied });
+  } catch (error) {
+    logger.error('Plan write status lookup failed.', logger.errorMetadata(error));
+    return res.status(503).json({ error: 'Plan write status unavailable.' });
   }
 };
 

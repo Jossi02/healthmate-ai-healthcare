@@ -44,6 +44,16 @@ AI v2는 version lower bound 중심의 `requirements.txt`를 사용하고 Python
 
 - [`develop/backend-api/supabase/migrations`](../develop/backend-api/supabase/migrations)
 
+기존 스키마에서 운동 계획을 교체하거나 추천 운동을 추가하려면 Backend를 시작하기 전에
+`20261228090000_replace_workout_plans.sql`과 `20261228090100_add_recommended_exercise.sql`을 순서대로 적용합니다.
+두 함수는 Backend의 `service_role`로 호출합니다. 함수가 없으면 기존 계획을 보호하기 위해 해당 쓰기가 실패합니다.
+채팅에서 저장 대기 중인 요청의 완료 여부를 확인하려면 `20260531090000_add_ai_was_idempotency_keys.sql`의 처리 기록 테이블도 필요합니다.
+
+DB 함수의 롤백과 실행 권한을 별도로 검사하려면 `develop/backend-api`에서
+`node scripts/test_workout_rpcs.js`를 실행합니다. 이 선택 검사는 Node가 `@electric-sql/pglite`를
+불러올 수 있는 환경이 필요합니다(검증 버전 0.3.16). 메모리에 예제 테이블을 만들어 실행하며
+실제 Supabase에는 연결하지 않습니다.
+
 Supabase `.temp`는 CLI local state이며 source가 아닙니다. 현재 snapshot에서는 source에서 제거되고 ignore됩니다.
 
 저장소에는 모든 Supabase 환경에 공통으로 적용할 수 있는 확정된 root initialization command가 없습니다. Migration 적용 방식은 사용하는 Supabase project와 CLI/workflow에 맞춰 결정해야 합니다. Schema가 준비되지 않으면 Backend readiness와 데이터 기능이 실패할 수 있습니다.

@@ -8,6 +8,7 @@ class ChatRequest(BaseModel):
     user_id: str
     user_message: str
     session_id: Optional[str] = None  # Public conversation identifier; checkpoint keys are tenant-scoped internally.
+    client_user_message_id: Optional[str] = None
     # -- Debug Overrides (개발/테스트용) --
     user_profile_override: Optional[dict[str, Any]] = None
 

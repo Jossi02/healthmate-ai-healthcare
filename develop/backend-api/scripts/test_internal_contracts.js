@@ -257,6 +257,20 @@ class FakeSupabase {
   from(tableName) {
     return new FakeQuery(tableName, this.tables, this.state);
   }
+
+  async rpc(name, { p_user_id: userId, p_items: items }) {
+    assert.equal(name, 'replace_workout_plans');
+    // Publish the fake transaction only on success. The SQL test exercises the actual function.
+    const tx = new FakeSupabase(this.tables, this.state.behaviors);
+    try {
+      await planMutationService.deleteWorkoutPlansForDates(tx, userId, items.map((item) => item.day));
+      const rows = await planMutationService.createWorkoutPlans(tx, userId, items);
+      this.tables = tx.tables;
+      return { data: rows.map(({ plan, exercise_items }) => ({ plan, exercise_items })), error: null };
+    } catch (error) {
+      return { data: null, error };
+    }
+  }
 }
 
 async function testExistingProfileNormalization() {
@@ -424,7 +438,18 @@ async function testCreateWorkoutPlansRollsBackOnChildInsertFailure() {
   assert.deepEqual(supabase.tables.exercise_items, []);
 }
 
-async function testReplaceWorkoutPlansKeepsOldPlanWhenNewCreateFails() {
+async function testReplaceWorkoutPlansRollsBackEachWriteFailure() {
+  for (const [table, phase, message] of [
+    ['exercise_items', 'before_insert', 'replacement insert failed'],
+    ['user_exercise_plans', 'before_delete', 'old plan delete failed'],
+    ['exercise_items', 'before_delete', 'old exercise delete failed'],
+    ['user_exercise_plans', 'before_insert', 'new plan insert failed'],
+  ]) {
+    await checkWorkoutReplacementRollback(table, phase, message);
+  }
+}
+
+async function checkWorkoutReplacementRollback(table, phase, message) {
   const supabase = new FakeSupabase(
     {
       user_exercise_plans: [
@@ -446,12 +471,9 @@ async function testReplaceWorkoutPlansKeepsOldPlanWhenNewCreateFails() {
         },
       ],
     },
-    {
-      exercise_items: {
-        before_insert: new Error('replacement insert failed'),
-      },
-    }
+    { [table]: { [phase]: new Error(message) } }
   );
+  const before = structuredClone(supabase.tables);
 
   await assert.rejects(
     () =>
@@ -463,13 +485,14 @@ async function testReplaceWorkoutPlansKeepsOldPlanWhenNewCreateFails() {
           ex_list: [{ exercise_name: 'pushup', sets: 3, calories: 30 }],
         },
       ]),
-    /replacement insert failed/
+    { message }
   );
 
   assert.equal(supabase.tables.user_exercise_plans.length, 1);
   assert.equal(supabase.tables.user_exercise_plans[0].exercise_id, 10);
   assert.equal(supabase.tables.exercise_items.length, 1);
   assert.equal(supabase.tables.exercise_items[0].exercise_id, 10);
+  assert.deepEqual(supabase.tables, before);
 }
 
 async function testReplaceWorkoutPlansSwapsPlansOnSuccess() {
@@ -509,6 +532,53 @@ async function testReplaceWorkoutPlansSwapsPlansOnSuccess() {
   assert.equal(supabase.tables.user_exercise_plans[0].exercise_type, 'replacement-plan');
   assert.equal(supabase.tables.exercise_items.length, 1);
   assert.equal(supabase.tables.exercise_items[0].exercise_name, 'pushup');
+  assert.deepEqual(created[0], {
+    day: '2026-04-16',
+    name: 'replacement-plan',
+    detail: 'pushup',
+    ex_list: [{ exercise_name: 'pushup', sets: 3, calories: 30 }],
+    plan: supabase.tables.user_exercise_plans[0],
+    exercise_items: supabase.tables.exercise_items,
+  });
+  assert.equal(created[0].plan.total_calories, 30);
+  assert.equal(created[0].exercise_items[0].exercise_id, created[0].plan.exercise_id);
+  assert.equal(created[0].exercise_items[0].target_sets, 3);
+}
+
+async function testReplaceWorkoutPlansRequiresAtomicRpc() {
+  const items = [
+    { day: '2026-04-17', name: 'rest', ex_list: [] },
+    { day: '2026-04-16', name: 'cardio', ex_list: [{ exercise_name: 'walk' }] },
+  ];
+  const missing = { code: 'PGRST202', message: 'Could not find the function public.replace_workout_plans' };
+  const calls = [];
+  const supabase = {
+    from() { assert.fail('Workout replacement must not issue separate table requests'); },
+    async rpc(name, args) {
+      calls.push({ name, args });
+      return { data: null, error: missing };
+    },
+  };
+  assert.deepEqual(await planMutationService.replaceWorkoutPlans(supabase, 'user-1', []), []);
+  await assert.rejects(
+    () => planMutationService.replaceWorkoutPlans(supabase, 'user-1', items),
+    (error) => error === missing
+  );
+  assert.deepEqual(calls, [
+    { name: 'replace_workout_plans', args: { p_user_id: 'user-1', p_items: items } },
+  ]);
+
+  const missingChild = [
+    { plan: { exercise_id: 1 }, exercise_items: [] },
+    { plan: { exercise_id: 2 }, exercise_items: [] },
+  ];
+  for (const data of [null, [], [{}, {}], missingChild]) {
+    supabase.rpc = async () => ({ data, error: null });
+    await assert.rejects(
+      () => planMutationService.replaceWorkoutPlans(supabase, 'user-1', items),
+      /Invalid replace_workout_plans result/
+    );
+  }
 }
 
 async function testCreateDietPlansStoresMealValueAndCaloriesOnly() {
@@ -774,6 +844,75 @@ function testRecommendationNameNormalization() {
   assert.equal(normalizeRecommendationName('Ｂａｎｄ　ＲＯＷ'), 'band row');
 }
 
+async function testRecommendedExerciseRpcContract() {
+  const db = require('../src/config/db');
+  const { rpc, from } = db;
+  const req = {
+    user: { user_id: 'user-1' },
+    body: {
+      user_id: 'user-2', target_date: '2026-04-16', exercise_name: ' Band Row ',
+      calories: '45 kcal', target_sets: '3',
+    },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { return body; },
+  };
+  const parent_plan = { exercise_id: 10, user_id: 'user-1', total_calories: 45 };
+  const item = { item_id: 99, exercise_id: 10, exercise_name: 'Band Row' };
+  const calls = [];
+  const tableCalls = [];
+  let result = { data: { parent_plan, item, already_exists: false }, error: null };
+  try {
+    db.from = (table) => {
+      tableCalls.push(table);
+      assert.fail('Recommendation must use only the atomic RPC');
+    };
+    db.rpc = async (name, args) => {
+      calls.push({ name, args });
+      return result;
+    };
+    assert.deepEqual(await userController.addRecommendedExercise(req, res), {
+      message: 'Recommended exercise added successfully.', parent_plan, item,
+    });
+    assert.deepEqual(calls, [{
+      name: 'add_recommended_exercise',
+      args: {
+        p_user_id: 'user-1', p_target_date: '2026-04-16', p_exercise_type: 'recommended',
+        p_exercise_name: 'Band Row', p_calories: 45, p_target_sets: 3, p_duration_minutes: null,
+      },
+    }]);
+    result.data.already_exists = true;
+    assert.deepEqual(await userController.addRecommendedExercise(req, res), {
+      message: 'Recommended exercise already exists.', already_exists: true, parent_plan, item,
+    });
+    assert.equal(res.statusCode, 200);
+
+    for (const failure of [
+      { data: null, error: { code: 'PGRST202' } },
+      { data: { parent_plan, item: null, already_exists: false }, error: null },
+    ]) {
+      result = failure;
+      res.statusCode = 200;
+      assert.deepEqual(await userController.addRecommendedExercise(req, res), {
+        error: 'Failed to add recommended exercise.',
+      });
+      assert.equal(res.statusCode, 500);
+    }
+    req.body.exercise_name = ' ';
+    assert.deepEqual(await userController.addRecommendedExercise(req, res), {
+      error: 'target_date and exercise_name are required.',
+    });
+    assert.equal(res.statusCode, 400);
+    assert.equal(calls.length, 4);
+    assert.deepEqual(tableCalls, []);
+  } finally {
+    db.rpc = rpc;
+    db.from = from;
+  }
+}
+
 async function testUuidValidation() {
   assert.equal(isValidUuid('6f6d8c2d-0c1a-4a3f-9f7a-2a8d4b7b9c10'), true);
   assert.equal(isValidUuid('codex-probe-1234'), false);
@@ -879,8 +1018,9 @@ async function main() {
   await testLoadExercisePlansWithItems();
   await testLoadExercisePlansEmpty();
   await testCreateWorkoutPlansRollsBackOnChildInsertFailure();
-  await testReplaceWorkoutPlansKeepsOldPlanWhenNewCreateFails();
+  await testReplaceWorkoutPlansRollsBackEachWriteFailure();
   await testReplaceWorkoutPlansSwapsPlansOnSuccess();
+  await testReplaceWorkoutPlansRequiresAtomicRpc();
   await testCreateDietPlansStoresMealValueAndCaloriesOnly();
   await testCreateDietPlansSplitsCompoundDailyMealText();
   await testDeleteWorkoutPlansForDatesRemovesChildren();
@@ -889,12 +1029,13 @@ async function main() {
   await testDeletePlanItemByOpaqueExerciseId();
   await testDeletePlanItemByOpaqueMealIdWithVirtualSlotSuffix();
   testRecommendationNameNormalization();
+  await testRecommendedExerciseRpcContract();
   await testUuidValidation();
   await testPasswordHashValidationRejectsBadHashes();
   await testPasswordVerificationHandlesValidHashes();
   await testPersistedChatThreadRoundTrip();
   await testDeleteChatThreadRemovesOnlyOwnedThreadData();
-  console.log('[internal-contracts] 21/21 passed');
+  console.log('[internal-contracts] 24/24 passed');
 }
 
 main().catch((error) => {

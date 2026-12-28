@@ -1010,6 +1010,7 @@ async def chat(
             "deps": deps,
             "trace_store": trace_store,
             "trace_id": trace_id,
+            "command_id": json.dumps([session_id, req.client_user_message_id or trace_id]),
             "user_id": req.user_id,
             "intent": intent,
             "response": response_text,
@@ -1138,6 +1139,7 @@ async def _was_write_and_save_pending(
     proposed_plan_action,
     checkpoint_db_path: str | None = None,
     session_id: str | None = None,
+    command_id: str | None = None,
 ) -> None:
     token = bind_trace(trace_id)
     try:
@@ -1150,6 +1152,7 @@ async def _was_write_and_save_pending(
         )
         write_result = await execute_was_writes(
             deps=deps,
+            command_id=command_id,
             user_id=user_id,
             intent=intent,
             response=response,
@@ -1201,6 +1204,7 @@ async def _run_sync_was_write(
     proposed_plan_action,
     checkpoint_db_path: str | None = None,
     session_id: str | None = None,
+    command_id: str | None = None,
 ) -> dict[str, Any]:
     trace_store.record_event(
         trace_id,
@@ -1211,6 +1215,7 @@ async def _run_sync_was_write(
     )
     write_result = await execute_was_writes(
         deps=deps,
+        command_id=command_id,
         user_id=user_id,
         intent=intent,
         response=response,
@@ -1510,6 +1515,11 @@ def _was_write_status(
         "write_succeeded": bool(write_result.get("write_succeeded")) if write_result else None,
         "pending_count": len(pending),
         "pending_write_types": _pending_write_types(pending),
+        "pending_plan_write_ids": [
+            write["write_id"] for write in pending
+            if write_result and isinstance(write, dict) and write.get("write_id")
+            and write.get("write_type") in {"plan_create", "plan_update", "plan_delete", "plan_check"}
+        ],
         "failed_write_types": _safe_list(write_result.get("failed_write_types")) if write_result else [],
         "succeeded_write_ids": _safe_list(write_result.get("succeeded_write_ids")) if write_result else [],
         "applied_profile": bool(write_result.get("applied_profile_changes")) if write_result else False,
